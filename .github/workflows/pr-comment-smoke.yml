@@ -1,8 +1,8 @@
 # Temporary smoke test for prComment on a real runner. Not for merging.
 name: PR comment smoke test
 on:
-  pull_request:
-    branches: [feat/pr-comment]
+  push:
+    branches: [test/pr-comment-smoke]
 
 permissions:
   contents: read
