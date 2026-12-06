@@ -452,7 +452,7 @@ function info(message) {
 // package.json
 var package_default = {
   name: "pgyer-upload-app-action",
-  version: "2.0.0",
+  version: "2.1.0",
   private: true,
   description: "GitHub Action that uploads Android, iOS and HarmonyOS apps to PGYER",
   type: "module",
@@ -551,6 +551,10 @@ function readInputs(getInput2) {
   } else if (overseaInput) {
     throw new InputError(`oversea must be true or false, not "${getInput2("oversea")}".`);
   }
+  const prCommentInput = getInput2("prComment").toLowerCase();
+  if (prCommentInput && !["true", "false"].includes(prCommentInput)) {
+    throw new InputError(`prComment must be true or false, not "${getInput2("prComment")}".`);
+  }
   let processingTimeout = DEFAULT_PROCESSING_TIMEOUT;
   const timeoutInput = getInput2("processingTimeout");
   if (timeoutInput) {
@@ -573,7 +577,9 @@ function readInputs(getInput2) {
     channelShortcut: getInput2("buildChannelShortcut"),
     oversea,
     downloadFileName: getInput2("downloadFileName"),
-    processingTimeout
+    processingTimeout,
+    prComment: prCommentInput === "true",
+    githubToken: getInput2("githubToken")
   };
 }
 function tokenForm(options) {
@@ -855,13 +861,156 @@ function buildLinks(info2) {
   };
 }
 
+// src/pr-comment.js
+import { readFile } from "node:fs/promises";
+var PLATFORMS = { 1: "iOS", 2: "Android", 3: "HarmonyOS" };
+var MARKETPLACE_URL = "https://github.com/marketplace/actions/upload-app-to-pgyer";
+var GitHubError = class extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+};
+async function readContext(env = process.env) {
+  let event = {};
+  if (env.GITHUB_EVENT_PATH) {
+    try {
+      event = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, "utf8")) ?? {};
+    } catch {
+      event = {};
+    }
+  }
+  return {
+    eventName: env.GITHUB_EVENT_NAME ?? "",
+    event,
+    repository: env.GITHUB_REPOSITORY ?? "",
+    sha: env.GITHUB_SHA ?? "",
+    apiUrl: (env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, ""),
+    serverUrl: (env.GITHUB_SERVER_URL || "https://github.com").replace(/\/+$/, ""),
+    runId: env.GITHUB_RUN_ID ?? ""
+  };
+}
+function gitHubClient({ apiUrl, token, userAgent }) {
+  return async function request(method, path4, body) {
+    const response = await fetch(`${apiUrl}${path4}`, {
+      method,
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${token}`,
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": userAgent,
+        ...body ? { "Content-Type": "application/json" } : {}
+      },
+      body: body ? JSON.stringify(body) : void 0,
+      signal: AbortSignal.timeout(3e4)
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      let message = text;
+      try {
+        message = JSON.parse(text).message ?? text;
+      } catch {
+      }
+      throw new GitHubError(response.status, `GitHub answered ${response.status} to ${method} ${path4.split("?")[0]}: ${String(message).slice(0, 200)}`);
+    }
+    return text ? JSON.parse(text) : null;
+  };
+}
+async function findPullRequests(context, request) {
+  const { eventName, event } = context;
+  if ((eventName === "pull_request" || eventName === "pull_request_target") && event.pull_request?.number) {
+    return [{ number: event.pull_request.number, headSha: event.pull_request.head?.sha ?? "" }];
+  }
+  if (eventName === "push" && context.sha && context.repository) {
+    const pulls = await request("GET", `/repos/${context.repository}/commits/${context.sha}/pulls`);
+    return (Array.isArray(pulls) ? pulls : []).filter((pull) => pull.state === "open" && pull.head?.sha === context.sha).map((pull) => ({ number: pull.number, headSha: context.sha }));
+  }
+  return [];
+}
+function commentMarker(info2) {
+  const app = String(info2.buildIdentifier || info2.buildShortcutUrl || "app").replace(/[^\w.-]/g, "").replace(/-{2,}/g, "-");
+  return `<!-- pgyer-upload-app-action:${String(info2.buildType ?? "").replace(/\D/g, "")}:${app || "app"} -->`;
+}
+function commentBody({ info: info2, buildURL, marker, headSha = "", context = {}, now = /* @__PURE__ */ new Date() }) {
+  const name = [info2.buildName, info2.buildVersion].filter(Boolean).join(" ") || "The build";
+  const build = info2.buildBuildVersion ? ` (build ${info2.buildBuildVersion})` : "";
+  const details = [];
+  if (PLATFORMS[info2.buildType]) {
+    details.push(PLATFORMS[info2.buildType]);
+  }
+  if (info2.buildFileSize && Number(info2.buildFileSize) > 0) {
+    details.push(humanSize(Number(info2.buildFileSize)));
+  }
+  if (/^[0-9a-f]{7,40}$/i.test(headSha)) {
+    details.push(`commit \`${headSha.slice(0, 7)}\``);
+  }
+  if (context.serverUrl && context.repository && /^\d+$/.test(String(context.runId ?? ""))) {
+    details.push(`[workflow run](${context.serverUrl}/${context.repository}/actions/runs/${context.runId})`);
+  }
+  details.push(`uploaded ${now.toISOString().slice(0, 16).replace("T", " ")} UTC`);
+  const lines = [
+    marker,
+    `### \u{1F4F1} ${escapeMarkdown(name + build)} is ready to install`,
+    "",
+    `**[Open the install page on your phone](${buildURL})**, or scan the QR code with the phone's camera.`,
+    ""
+  ];
+  if (/^https:\/\//.test(info2.buildQRCodeURL ?? "")) {
+    lines.push(`<img src="${escapeHtml(info2.buildQRCodeURL)}" width="160" height="160" alt="QR code for installing this build">`, "");
+  }
+  lines.push(
+    details.join(" \xB7 "),
+    "",
+    `<sub>The link installs exactly this build. This comment is updated each time the workflow uploads the app again. Posted by <a href="${MARKETPLACE_URL}">Upload App to PGYER</a>.</sub>`
+  );
+  return lines.join("\n");
+}
+async function upsertComment(request, repository, number, marker, body) {
+  for (let page = 1; page <= 10; page += 1) {
+    const comments = await request("GET", `/repos/${repository}/issues/${number}/comments?per_page=100&page=${page}`);
+    if (!Array.isArray(comments) || comments.length === 0) {
+      break;
+    }
+    const existing = comments.find((comment) => typeof comment.body === "string" && comment.body.startsWith(marker));
+    if (existing) {
+      try {
+        const updated = await request("PATCH", `/repos/${repository}/issues/comments/${existing.id}`, { body });
+        return { action: "updated", url: updated?.html_url ?? existing.html_url ?? "" };
+      } catch (error2) {
+        if (!(error2 instanceof GitHubError) || ![403, 404].includes(error2.status)) {
+          throw error2;
+        }
+        break;
+      }
+    }
+    if (comments.length < 100) {
+      break;
+    }
+  }
+  const created = await request("POST", `/repos/${repository}/issues/${number}/comments`, { body });
+  return { action: "created", url: created?.html_url ?? "" };
+}
+function commentFailureHint(error2) {
+  const message = error2 instanceof Error ? error2.message : String(error2);
+  if (error2 instanceof GitHubError && (error2.status === 403 || error2.status === 401)) {
+    return `${message}. Give the job permission to comment by adding "permissions: { contents: read, pull-requests: write }" to the workflow. Pull requests from forks never get this permission.`;
+  }
+  return message;
+}
+function escapeMarkdown(text) {
+  return escapeHtml(text).replace(/([\\`*_[\]#|~])/g, "\\$1");
+}
+function escapeHtml(value) {
+  return String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+
 // src/main.js
 var USER_AGENT = `pgyer-upload-app-action/${package_default.version} Node/${process.version}`;
 var INSTALL_TYPES = { 1: "public", 2: "password", 3: "invitation only" };
 var OUTPUT_FIELDS = ["buildKey", "buildVersion", "buildBuildVersion", "buildShortcutUrl", "buildQRCodeURL"];
 async function run() {
   try {
-    for (const name of ["_api_key", "buildPassword"]) {
+    for (const name of ["_api_key", "buildPassword", "githubToken"]) {
       const value = getInput(name);
       if (value) {
         setSecret(value);
@@ -891,8 +1040,40 @@ async function run() {
       info(`[PGYER] QR code: ${outputs.buildQRCodeURL}`);
     }
     await writeSummary(info2, outputs);
+    if (options.prComment) {
+      await commentOnPullRequests(info2, outputs, options);
+    }
   } catch (error2) {
     setFailed(error2 instanceof Error ? error2.message : String(error2));
+  }
+}
+async function commentOnPullRequests(info2, outputs, options) {
+  try {
+    if (!options.githubToken) {
+      warning("prComment is true, but githubToken is empty, so no comment was posted.");
+      return;
+    }
+    const context = await readContext();
+    const request = gitHubClient({ apiUrl: context.apiUrl, token: options.githubToken, userAgent: USER_AGENT });
+    const pulls = await findPullRequests(context, request);
+    if (!pulls.length) {
+      info("[PGYER] This run does not belong to an open pull request, so no comment was posted.");
+      return;
+    }
+    if (context.event.repository?.private === false) {
+      warning(
+        "This repository is public: everyone who can see the pull request can open the install page. Use password or invitation-only install for builds that are not for the public."
+      );
+    }
+    const marker = commentMarker(info2);
+    for (const pull of pulls) {
+      const body = commentBody({ info: info2, buildURL: outputs.appBuildURL, marker, headSha: pull.headSha, context });
+      const result = await upsertComment(request, context.repository, pull.number, marker, body);
+      const verb = result.action === "updated" ? "Updated the install comment on" : "Posted the install link on";
+      info(`[PGYER] ${verb} pull request #${pull.number}${result.url ? `: ${result.url}` : ""}`);
+    }
+  } catch (error2) {
+    warning(`Could not comment on the pull request. ${commentFailureHint(error2)}`);
   }
 }
 async function checkFile(filePath) {
@@ -969,14 +1150,14 @@ async function writeSummary(info2, outputs) {
         { data: "Download page", header: true }
       ],
       [
-        escapeHtml(info2.buildName),
-        escapeHtml(info2.buildVersion),
-        escapeHtml(info2.buildBuildVersion),
-        `<a href="${escapeHtml(outputs.appPgyerURL)}">${escapeHtml(outputs.appPgyerURL)}</a>`
+        escapeHtml2(info2.buildName),
+        escapeHtml2(info2.buildVersion),
+        escapeHtml2(info2.buildBuildVersion),
+        `<a href="${escapeHtml2(outputs.appPgyerURL)}">${escapeHtml2(outputs.appPgyerURL)}</a>`
       ]
     ]);
     if (outputs.buildQRCodeURL) {
-      summary2.addImage(escapeHtml(outputs.buildQRCodeURL), "QR code for installing the build", {
+      summary2.addImage(escapeHtml2(outputs.buildQRCodeURL), "QR code for installing the build", {
         width: "160",
         height: "160"
       });
@@ -986,7 +1167,7 @@ async function writeSummary(info2, outputs) {
     warning(`Could not write the job summary: ${error2.message}`);
   }
 }
-function escapeHtml(value) {
+function escapeHtml2(value) {
   return String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 

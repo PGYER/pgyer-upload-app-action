@@ -76,6 +76,11 @@ export function readInputs(getInput) {
     throw new InputError(`oversea must be true or false, not "${getInput('oversea')}".`);
   }
 
+  const prCommentInput = getInput('prComment').toLowerCase();
+  if (prCommentInput && !['true', 'false'].includes(prCommentInput)) {
+    throw new InputError(`prComment must be true or false, not "${getInput('prComment')}".`);
+  }
+
   let processingTimeout = DEFAULT_PROCESSING_TIMEOUT;
   const timeoutInput = getInput('processingTimeout');
   if (timeoutInput) {
@@ -100,6 +105,8 @@ export function readInputs(getInput) {
     oversea,
     downloadFileName: getInput('downloadFileName'),
     processingTimeout,
+    prComment: prCommentInput === 'true',
+    githubToken: getInput('githubToken'),
   };
 }
 

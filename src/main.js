@@ -4,6 +4,15 @@ import * as core from '@actions/core';
 import pkg from '../package.json' with { type: 'json' };
 import { InputError, readInputs, tokenForm } from './inputs.js';
 import { buildLinks, DEFAULT_API_SERVERS, humanSize, uploadApp } from './pgyer.js';
+import {
+  commentBody,
+  commentFailureHint,
+  commentMarker,
+  findPullRequests,
+  gitHubClient,
+  readContext,
+  upsertComment,
+} from './pr-comment.js';
 
 export const USER_AGENT = `pgyer-upload-app-action/${pkg.version} Node/${process.version}`;
 
@@ -13,7 +22,7 @@ const OUTPUT_FIELDS = ['buildKey', 'buildVersion', 'buildBuildVersion', 'buildSh
 export async function run() {
   try {
     // Mask the secrets before anything else can print them.
-    for (const name of ['_api_key', 'buildPassword']) {
+    for (const name of ['_api_key', 'buildPassword', 'githubToken']) {
       const value = core.getInput(name);
       if (value) {
         core.setSecret(value);
@@ -47,8 +56,42 @@ export async function run() {
       core.info(`[PGYER] QR code: ${outputs.buildQRCodeURL}`);
     }
     await writeSummary(info, outputs);
+    if (options.prComment) {
+      await commentOnPullRequests(info, outputs, options);
+    }
   } catch (error) {
     core.setFailed(error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** Posts or updates the install comment. A failure here only warns: the build is already published. */
+async function commentOnPullRequests(info, outputs, options) {
+  try {
+    if (!options.githubToken) {
+      core.warning('prComment is true, but githubToken is empty, so no comment was posted.');
+      return;
+    }
+    const context = await readContext();
+    const request = gitHubClient({ apiUrl: context.apiUrl, token: options.githubToken, userAgent: USER_AGENT });
+    const pulls = await findPullRequests(context, request);
+    if (!pulls.length) {
+      core.info('[PGYER] This run does not belong to an open pull request, so no comment was posted.');
+      return;
+    }
+    if (context.event.repository?.private === false) {
+      core.warning(
+        'This repository is public: everyone who can see the pull request can open the install page. Use password or invitation-only install for builds that are not for the public.',
+      );
+    }
+    const marker = commentMarker(info);
+    for (const pull of pulls) {
+      const body = commentBody({ info, buildURL: outputs.appBuildURL, marker, headSha: pull.headSha, context });
+      const result = await upsertComment(request, context.repository, pull.number, marker, body);
+      const verb = result.action === 'updated' ? 'Updated the install comment on' : 'Posted the install link on';
+      core.info(`[PGYER] ${verb} pull request #${pull.number}${result.url ? `: ${result.url}` : ''}`);
+    }
+  } catch (error) {
+    core.warning(`Could not comment on the pull request. ${commentFailureHint(error)}`);
   }
 }
 

@@ -43,6 +43,14 @@ inputs:
     description: 'Seconds to wait for PGYER to process the build after the upload.'
     required: false
     default: '600'
+  prComment:
+    description: 'true to post the install link and QR code of the build on the pull request, and update that comment on later uploads of the same app. Works for pull_request runs, and for push runs when the pushed commit is the latest commit of an open pull request. Needs "pull-requests: write" in the workflow permissions. If commenting fails, the step only warns.'
+    required: false
+    default: 'false'
+  githubToken:
+    description: 'Token used to comment on the pull request. The default workflow token is enough when the job has "pull-requests: write" permission.'
+    required: false
+    default: ${{ github.token }}
   downloadFileName:
     description: 'File name people get when they download the build, such as MyApp-1.2.3.apk. Plain ASCII only. Defaults to the name of the uploaded file.'
     required: false

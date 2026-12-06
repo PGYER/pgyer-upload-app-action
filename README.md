@@ -94,6 +94,44 @@ Give the step an `id`, then read `steps.<id>.outputs.<name>`:
 
 Passing outputs through `env` rather than writing `${{ }}` inside `run` keeps unusual characters in app names or release notes from breaking the script.
 
+### Post the install link on the pull request
+
+With `prComment: true`, the action comments on the pull request with a link and a QR code that install exactly this build. Later uploads of the same app update that comment instead of adding new ones. Reviewers can install the build from the pull request on their phone, including in the GitHub mobile app.
+
+This also works for AI coding agents that work in pull requests, such as GitHub Copilot coding agent, OpenAI Codex or Claude Code: the agent pushes to the pull request branch, the workflow builds and uploads, and you install the new build from the pull request.
+
+```yaml
+name: Android build for pull requests
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write   # needed to comment
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: ./gradlew assembleDebug
+      - uses: PGYER/pgyer-upload-app-action@v2
+        with:
+          _api_key: ${{ secrets.PGYER_API_KEY }}
+          appFilePath: app/build/outputs/apk/debug/app-debug.apk
+          prComment: true
+```
+
+- It comments for `pull_request` runs, and for `push` runs when the pushed commit is the latest commit of an open pull request. Other runs upload as usual without commenting.
+- If the comment cannot be posted, for example because the job lacks `pull-requests: write`, the step only shows a warning. The build is still published.
+- Trigger the workflow on `pull_request` or on `push`, not both: with both, every commit of a pull request is built and uploaded twice.
+- Pull requests from forks do not get repository secrets or write permission, so they can neither upload nor comment.
+- **Public repositories:** everyone who can see the pull request can open the install page. Use password or invitation-only install for builds that are not for the public. A password is never shown in the comment.
+
 ## Inputs
 
 Only `_api_key` and `appFilePath` are required. Settings you leave out are not sent, so PGYER keeps the ones of the previous version.
@@ -113,6 +151,8 @@ Only `_api_key` and `appFilePath` are required. Settings you leave out are not s
 | `oversea` | `true` for the overseas upload acceleration, `false` for the mainland China one. Leave it out to let PGYER choose by the runner's IP address. |
 | `processingTimeout` | Seconds to wait for PGYER to process the build after the upload. Default `600`. |
 | `downloadFileName` | File name people get when they download the build, such as `MyApp-1.2.3.apk`. Plain ASCII only. Defaults to the uploaded file's name. |
+| `prComment` | `true` to post the install link and QR code on the pull request (see above). Default `false`. |
+| `githubToken` | Token used to comment. Defaults to the workflow token, which needs `pull-requests: write`. |
 
 ## Outputs
 

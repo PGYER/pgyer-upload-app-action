@@ -7,7 +7,7 @@ import path from 'node:path';
 import { before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import pkg from '../package.json' with { type: 'json' };
-import { BUILD_INFO, formOf, SECURITY_TOKEN, SIGNATURE, startPgyer } from './support/fake-pgyer.js';
+import { BUILD_INFO, formOf, SECURITY_TOKEN, sendJson, SIGNATURE, startPgyer, startServer } from './support/fake-pgyer.js';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const KEY = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4';
@@ -23,7 +23,7 @@ before(async () => {
 });
 
 /** Runs an entry point with the given inputs; resolves to { code, stdout, outputs, summary }. */
-async function runAction(entry, inputs, servers) {
+async function runAction(entry, inputs, servers, extraEnv = {}) {
   const runDir = await mkdtemp(path.join(dir, 'run-'));
   const outputFile = path.join(runDir, 'output');
   const summaryFile = path.join(runDir, 'summary');
@@ -37,7 +37,7 @@ async function runAction(entry, inputs, servers) {
     GITHUB_OUTPUT: outputFile,
     GITHUB_STEP_SUMMARY: summaryFile,
     PGYER_API_SERVERS: servers.join(','),
-  });
+  }, extraEnv);
   const { code, stdout } = await new Promise((resolve) => {
     execFile(process.execPath, [path.join(ROOT, entry)], { env, cwd: dir }, (error, stdout, stderr) => {
       resolve({ code: error ? error.code : 0, stdout: stdout + stderr });
@@ -155,6 +155,150 @@ for (const entry of ['src/index.js', 'dist/index.js']) {
         assert.equal(pgyer.requests.length, 0);
       } finally {
         await pgyer.close();
+      }
+    });
+  });
+}
+
+const GITHUB_TOKEN = 'ghs_fakeWorkflowToken0123456789';
+const HEAD_SHA = '0123456789abcdef0123456789abcdef01234567';
+
+/** A fake GitHub API holding the comments of pull request #12 of o/r. */
+async function startGitHub({ failWrites = false } = {}) {
+  const comments = [];
+  const server = await startServer((request, res) => {
+    const url = new URL(request.url, 'http://localhost');
+    const route = `${request.method} ${url.pathname}`;
+    if (route === `GET /repos/o/r/commits/${HEAD_SHA}/pulls`) {
+      return sendJson(res, [{ number: 12, state: 'open', head: { sha: HEAD_SHA } }]);
+    }
+    if (route === 'GET /repos/o/r/issues/12/comments') {
+      return sendJson(res, url.searchParams.get('page') === '1' ? comments : []);
+    }
+    if (failWrites) {
+      return sendJson(res, { message: 'Resource not accessible by integration' }, 403);
+    }
+    const body = request.body.length ? JSON.parse(request.body.toString('utf8')).body : '';
+    if (route === 'POST /repos/o/r/issues/12/comments') {
+      const comment = { id: 100 + comments.length, body, html_url: `https://github.com/o/r/pull/12#issuecomment-${100 + comments.length}` };
+      comments.push(comment);
+      return sendJson(res, comment, 201);
+    }
+    const patch = url.pathname.match(/^\/repos\/o\/r\/issues\/comments\/(\d+)$/);
+    if (request.method === 'PATCH' && patch) {
+      const comment = comments.find((c) => c.id === Number(patch[1]));
+      comment.body = body;
+      return sendJson(res, comment);
+    }
+    return sendJson(res, { message: 'Not Found' }, 404);
+  });
+  return Object.assign(server, { comments });
+}
+
+/** Writes an event payload and returns the GITHUB_* variables of a run. */
+async function githubEnv(github, eventName, payload) {
+  const eventFile = path.join(await mkdtemp(path.join(dir, 'event-')), 'event.json');
+  await writeFile(eventFile, JSON.stringify(payload));
+  return {
+    GITHUB_API_URL: github.url,
+    GITHUB_SERVER_URL: 'https://github.com',
+    GITHUB_REPOSITORY: 'o/r',
+    GITHUB_RUN_ID: '99',
+    GITHUB_SHA: eventName === 'push' ? HEAD_SHA : 'feedfacefeedfacefeedfacefeedfacefeedface',
+    GITHUB_EVENT_NAME: eventName,
+    GITHUB_EVENT_PATH: eventFile,
+  };
+}
+
+const PULL_REQUEST_EVENT = { pull_request: { number: 12, head: { sha: HEAD_SHA } }, repository: { private: true } };
+
+for (const entry of ['src/index.js', 'dist/index.js']) {
+  describe(`pull request comments with ${entry}`, () => {
+    test('posts the install link on the pull request, then updates the same comment', async () => {
+      const pgyer = await startPgyer();
+      const github = await startGitHub();
+      try {
+        const env = await githubEnv(github, 'pull_request', PULL_REQUEST_EVENT);
+        const inputs = { _api_key: KEY, appFilePath: appFile, prComment: 'true', githubToken: GITHUB_TOKEN };
+        let result = await runAction(entry, inputs, [pgyer.url], env);
+        assert.equal(result.code, 0, result.stdout);
+        assert.equal(github.comments.length, 1);
+        const body = github.comments[0].body;
+        assert.match(body, /^<!-- pgyer-upload-app-action:2:demo -->\n/);
+        assert.match(body, /\(https:\/\/www\.pgyer\.com\/abcdef0123456789\)/);
+        assert.match(body, /<img src="https:\/\/www\.pgyer\.com\/app\/qrcodeHistory\/qr123"/);
+        assert.match(body, /commit `0123456` · \[workflow run\]\(https:\/\/github\.com\/o\/r\/actions\/runs\/99\)/);
+        const write = github.requests.find((r) => r.method === 'POST');
+        assert.equal(write.headers.authorization, `Bearer ${GITHUB_TOKEN}`);
+        assert.match(write.headers['user-agent'], /^pgyer-upload-app-action\//);
+        assert.match(result.stdout, new RegExp(`^::add-mask::${GITHUB_TOKEN}$`, 'm'));
+        assert.equal(visibleLog(result.stdout).includes(GITHUB_TOKEN), false);
+        assert.match(visibleLog(result.stdout), /Posted the install link on pull request #12: https:\/\/github\.com\/o\/r\/pull\/12#issuecomment-100/);
+        assert.doesNotMatch(result.stdout, /::warning::/);
+
+        result = await runAction(entry, inputs, [pgyer.url], env);
+        assert.equal(result.code, 0, result.stdout);
+        assert.equal(github.comments.length, 1, 'the second upload updates the comment instead of adding one');
+        assert.deepEqual(github.requests.filter((r) => r.method !== 'GET').map((r) => r.method), ['POST', 'PATCH']);
+        assert.match(visibleLog(result.stdout), /Updated the install comment on pull request #12/);
+      } finally {
+        await pgyer.close();
+        await github.close();
+      }
+    });
+
+    test('comments on the open pull request of a pushed commit, and warns on a public repository', async () => {
+      const pgyer = await startPgyer();
+      const github = await startGitHub();
+      try {
+        const env = await githubEnv(github, 'push', { ref: 'refs/heads/agent-fix', repository: { private: false } });
+        const result = await runAction(entry, { _api_key: KEY, appFilePath: appFile, prComment: 'true', githubToken: GITHUB_TOKEN }, [pgyer.url], env);
+        assert.equal(result.code, 0, result.stdout);
+        assert.equal(github.comments.length, 1);
+        assert.match(result.stdout, /^::warning::This repository is public/m);
+      } finally {
+        await pgyer.close();
+        await github.close();
+      }
+    });
+
+    test('a failed comment only warns: the upload still succeeds with all outputs', async () => {
+      const pgyer = await startPgyer();
+      const github = await startGitHub({ failWrites: true });
+      try {
+        const env = await githubEnv(github, 'pull_request', PULL_REQUEST_EVENT);
+        const result = await runAction(entry, { _api_key: KEY, appFilePath: appFile, prComment: 'true', githubToken: GITHUB_TOKEN }, [pgyer.url], env);
+        assert.equal(result.code, 0, result.stdout);
+        assert.equal(result.outputs.appBuildURL, 'https://www.pgyer.com/abcdef0123456789');
+        assert.match(result.stdout, /^::warning::Could not comment on the pull request\. GitHub answered 403 .*pull-requests: write/m);
+        assert.doesNotMatch(result.stdout, /::error::/);
+      } finally {
+        await pgyer.close();
+        await github.close();
+      }
+    });
+
+    test('is off by default and skips runs without a pull request', async () => {
+      const pgyer = await startPgyer();
+      const github = await startGitHub();
+      try {
+        let env = await githubEnv(github, 'pull_request', PULL_REQUEST_EVENT);
+        let result = await runAction(entry, { _api_key: KEY, appFilePath: appFile, githubToken: GITHUB_TOKEN }, [pgyer.url], env);
+        assert.equal(result.code, 0, result.stdout);
+        assert.equal(github.requests.length, 0);
+
+        env = await githubEnv(github, 'workflow_dispatch', {});
+        result = await runAction(entry, { _api_key: KEY, appFilePath: appFile, prComment: 'true', githubToken: GITHUB_TOKEN }, [pgyer.url], env);
+        assert.equal(result.code, 0, result.stdout);
+        assert.equal(github.requests.length, 0);
+        assert.match(visibleLog(result.stdout), /does not belong to an open pull request/);
+
+        result = await runAction(entry, { _api_key: KEY, appFilePath: appFile, prComment: 'yes' }, [pgyer.url], env);
+        assert.equal(result.code, 1);
+        assert.match(result.stdout, /::error::prComment must be true or false/);
+      } finally {
+        await pgyer.close();
+        await github.close();
       }
     });
   });
