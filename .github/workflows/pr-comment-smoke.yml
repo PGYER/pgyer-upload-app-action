@@ -1,0 +1,26 @@
+# Temporary smoke test for prComment on a real runner. Not for merging.
+name: PR comment smoke test
+on:
+  pull_request:
+    branches: [feat/pr-comment]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./
+        id: pgyer
+        with:
+          _api_key: ${{ secrets.PGYER_API_KEY }}
+          appFilePath: smoke/clitest.apk
+          buildUpdateDescription: prComment smoke test, run ${{ github.run_number }} (${{ github.event_name }})
+          prComment: true
+      - name: Show the outputs
+        env:
+          BUILD_URL: ${{ steps.pgyer.outputs.appBuildURL }}
+        run: echo "build page $BUILD_URL"
